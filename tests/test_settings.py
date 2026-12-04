@@ -22,6 +22,7 @@ from claude_swap.settings import (
     UnrecognizedKey,
     UpdateSettings,
     UsageSettings,
+    _read_raw,
     effective_settings,
     explicit_share_history,
     load_run_settings,
@@ -34,6 +35,7 @@ from claude_swap.settings import (
     save_settings,
     set_setting,
     settings_path,
+    settings_write_path,
     unrecognized_keys,
     unset_setting,
 )
@@ -182,6 +184,21 @@ class TestUiSettings:
         with pytest.raises(ConfigError, match="dark, light"):
             set_setting(tmp_path, "ui.theme", "purple")
 
+    def test_org_tag_defaults_auto_round_trips_and_ignores_bad_values(
+        self, tmp_path: Path
+    ):
+        assert load_ui_settings(tmp_path).org_tag == "auto"
+        assert set_setting(tmp_path, "ui.orgTag", "off") == "off"
+        assert load_ui_settings(tmp_path).org_tag == "off"
+        with pytest.raises(ConfigError, match="auto, on, off"):
+            set_setting(tmp_path, "ui.orgTag", "sometimes")
+        raw = {"ui": {"orgTag": "no", "theme": "light"}}
+        settings_path(tmp_path).write_text(json.dumps(raw))
+        assert load_ui_settings(tmp_path) == UiSettings(theme="light")
+        raw = {"ui": {"orgTag": "on", "theme": "purple"}}
+        settings_path(tmp_path).write_text(json.dumps(raw))
+        assert load_ui_settings(tmp_path) == UiSettings(org_tag="on")
+
 
 class TestRunSettings:
     def test_missing_file_defaults_to_shared_history(self, tmp_path: Path):
@@ -269,6 +286,37 @@ class TestUsageSettings:
         assert unset_setting(tmp_path, "usage.headerProbe") is True
         assert load_usage_settings(tmp_path).header_probe is False
 
+    def test_fable_probe_is_an_opt_in_of_its_own(self, tmp_path: Path):
+        # Agreeing to a Haiku token is not agreeing to spend Fable quota.
+        assert set_setting(tmp_path, "usage.headerProbe", "true") is True
+        assert load_usage_settings(tmp_path) == UsageSettings(
+            header_probe=True, fable_probe=False
+        )
+        assert set_setting(tmp_path, "usage.fableProbe", "true") is True
+        assert load_usage_settings(tmp_path) == UsageSettings(
+            header_probe=True, fable_probe=True
+        )
+        assert unset_setting(tmp_path, "usage.fableProbe") is True
+        assert load_usage_settings(tmp_path).fable_probe is False
+
+    def test_request_log_is_off_until_set(self, tmp_path: Path):
+        assert load_usage_settings(tmp_path).request_log is False
+        assert set_setting(tmp_path, "usage.requestLog", "true") is True
+        assert load_usage_settings(tmp_path) == UsageSettings(request_log=True)
+        assert unset_setting(tmp_path, "usage.requestLog") is True
+        assert load_usage_settings(tmp_path).request_log is False
+
+    def test_a_non_bool_key_does_not_take_the_other_one_down(
+        self, tmp_path: Path, caplog
+    ):
+        settings_path(tmp_path).write_text(
+            json.dumps({"usage": {"headerProbe": True, "fableProbe": "yes"}})
+        )
+        with caplog.at_level(logging.WARNING, logger="claude-swap"):
+            loaded = load_usage_settings(tmp_path)
+        assert loaded == UsageSettings(header_probe=True, fable_probe=False)
+        assert "usage.fableProbe must be true or false" in caplog.text
+
 
 class TestSettingSpecs:
     def test_registry_covers_every_dataclass_field(self):
@@ -316,9 +364,15 @@ class TestSetUnsetSetting:
             set_setting(tmp_path, "autoswitch.unhealthyTicks", "3.5")
 
     def test_set_rejects_out_of_range_without_writing(self, tmp_path: Path):
-        with pytest.raises(ConfigError, match="between 50 and 99.9"):
+        with pytest.raises(ConfigError, match="between 40 and 99.9"):
             set_setting(tmp_path, "autoswitch.threshold", "200")
+        with pytest.raises(ConfigError, match="between 40 and 99.9"):
+            set_setting(tmp_path, "autoswitch.threshold", "39.9")
         assert not settings_path(tmp_path).exists()
+
+    def test_set_accepts_the_lower_bound(self, tmp_path: Path):
+        assert set_setting(tmp_path, "autoswitch.threshold", "40") == 40.0
+        assert load_settings(tmp_path).threshold == 40.0
 
     def test_set_rejects_unknown_key(self, tmp_path: Path):
         with pytest.raises(ConfigError, match="unknown setting"):
@@ -384,6 +438,15 @@ class TestEffectiveSettings:
         assert by_key["autoswitch.intervalSeconds"] is False
 
 
+def _settings_warnings(caplog) -> list[str]:
+    """The settings.json lines in the captured log, and no one else's."""
+    return [
+        message
+        for message in (r.getMessage() for r in caplog.records)
+        if message.startswith("settings.json:")
+    ]
+
+
 class TestUnrecognizedKeys:
     """A key nothing reads stays in the file and changes nothing;
     `unrecognized_keys` is what names it."""
@@ -432,11 +495,18 @@ class TestUnrecognizedKeys:
         [
             ("Strategy", "strategy"),
             ("treshold", "threshold"),
-            ("hysteresis", "hysteresisPct"),
             ("models", "model"),
-            # Shares a word with a real key, or is merely short: not a typo.
+            ("weekly_threshold", "weeklyThreshold"),
+            # A shortened name, as the `cswap auto` flags spell these two.
+            ("interval", "intervalSeconds"),
+            ("cooldown", "cooldownSeconds"),
+            ("hysteresis", "hysteresisPct"),
+            # Shares a word with a real key, or is too short to mean one.
             ("graceSeconds", None),
+            ("holdSeconds", None),
+            ("maxThreshold", None),
             ("order", None),
+            ("th", None),
         ],
     )
     def test_suggestion_only_for_a_near_miss(self, tmp_path: Path, written, meant):
@@ -446,6 +516,27 @@ class TestUnrecognizedKeys:
         (item,) = unrecognized_keys(tmp_path)
         assert item.dotted == f"autoswitch.{written}"
         assert item.suggestion == (f"autoswitch.{meant}" if meant else None)
+
+    def test_setting_written_flat_at_the_top_level_is_told_where_it_belongs(
+        self, tmp_path: Path
+    ):
+        settings_path(tmp_path).write_text(json.dumps({"autoswitch.threshold": 80}))
+        (item,) = unrecognized_keys(tmp_path)
+        assert item == UnrecognizedKey("autoswitch.threshold", "autoswitch.threshold")
+        assert item.describe() == (
+            "'autoswitch.threshold' is not a key this version reads, so it has "
+            "no effect; it belongs inside 'autoswitch' as 'threshold'"
+        )
+        assert load_settings(tmp_path) == AutoSwitchSettings()
+
+    def test_key_is_quoted_so_stray_whitespace_shows(self, tmp_path: Path):
+        settings_path(tmp_path).write_text(
+            json.dumps({"autoswitch": {"threshold ": 80, "a\nb": 1}})
+        )
+        spaced, broken = (item.describe() for item in unrecognized_keys(tmp_path))
+        assert spaced.startswith("'autoswitch.threshold ' is not a key")
+        assert spaced.endswith("did you mean autoswitch.threshold?")
+        assert "\n" not in broken
 
     def test_every_registered_key_is_recognized(self, tmp_path: Path):
         raw: dict = {"schemaVersion": 1}
@@ -472,10 +563,10 @@ class TestUnrecognizedKeys:
         }))
         with caplog.at_level(logging.WARNING, logger="claude-swap"):
             log_unrecognized_keys(tmp_path)
-        assert [r.getMessage() for r in caplog.records] == [
-            "settings.json: autoswitch.hysteresisPCT is not a key this version "
+        assert _settings_warnings(caplog) == [
+            "settings.json: 'autoswitch.hysteresisPCT' is not a key this version "
             "reads, so it has no effect; did you mean autoswitch.hysteresisPct?",
-            "settings.json: autoswitch.futureKnob is not a key this version "
+            "settings.json: 'autoswitch.futureKnob' is not a key this version "
             "reads, so it has no effect",
         ]
 
@@ -491,18 +582,7 @@ class TestUnrecognizedKeys:
             load_update_settings(tmp_path)
             load_usage_settings(tmp_path)
             effective_settings(tmp_path)
-        assert caplog.records == []
-
-    def test_unrecognized_keys_survive_a_write(self, tmp_path: Path):
-        settings_path(tmp_path).write_text(json.dumps({
-            "futureSection": {"x": 1},
-            "autoswitch": {"hysteresisPCT": 5},
-        }))
-        set_setting(tmp_path, "autoswitch.threshold", "80")
-        assert [item.dotted for item in unrecognized_keys(tmp_path)] == [
-            "futureSection",
-            "autoswitch.hysteresisPCT",
-        ]
+        assert _settings_warnings(caplog) == []
 
 
 class TestMergedWithCli:
@@ -689,3 +769,108 @@ class TestWeeklyThreshold:
     def test_cli_value_is_clamped(self):
         merged = merged_with_cli(AutoSwitchSettings(), _args(weekly_threshold=970.0))
         assert merged.weekly_threshold == 99.9
+
+
+def _local(root: Path) -> Path:
+    return root / "settings.local.json"
+
+
+class TestLocalOverlay:
+    """``settings.local.json`` is opt-in: until someone creates it,
+    settings.json is the only file; once it exists it overrides settings.json
+    and takes every write."""
+
+    def test_without_an_overlay_nothing_creates_one(self, tmp_path: Path):
+        assert settings_write_path(tmp_path) == settings_path(tmp_path)
+        set_setting(tmp_path, "autoswitch.threshold", "80")
+        assert not _local(tmp_path).exists()
+        assert json.loads(settings_path(tmp_path).read_text())["autoswitch"] == {
+            "threshold": 80.0
+        }
+
+    @pytest.mark.parametrize(
+        "base, local, merged",
+        [
+            ({"a": {"k": 1, "j": 2}}, {"a": {"k": 3}}, {"a": {"k": 3, "j": 2}}),
+            ({"x": [1], "y": 1}, {"x": [2]}, {"x": [2], "y": 1}),
+            ({"a": {"k": 1}}, {"a": 5}, {"a": 5}),
+            ({}, {"a": {"k": 1}}, {"a": {"k": 1}}),
+        ],
+    )
+    def test_reads_see_local_over_base(self, tmp_path: Path, base, local, merged):
+        settings_path(tmp_path).write_text(json.dumps(base))
+        _local(tmp_path).write_text(json.dumps(local))
+        assert _read_raw(settings_path(tmp_path)) == merged
+
+    @pytest.mark.parametrize(
+        "write",
+        [
+            lambda root: set_setting(root, "autoswitch.threshold", "70"),
+            lambda root: save_settings(root, AutoSwitchSettings(threshold=70.0)),
+        ],
+        ids=["set", "save"],
+    )
+    def test_with_an_overlay_writes_go_to_it_alone(self, tmp_path: Path, write):
+        settings_path(tmp_path).write_text(json.dumps({"autoswitch": {"threshold": 80}}))
+        before = settings_path(tmp_path).read_bytes()
+        _local(tmp_path).write_text("{}")
+        assert settings_write_path(tmp_path) == _local(tmp_path)
+        write(tmp_path)
+        assert settings_path(tmp_path).read_bytes() == before
+        assert json.loads(_local(tmp_path).read_text())["autoswitch"]["threshold"] == 70.0
+        assert load_settings(tmp_path).threshold == 70.0
+
+    def test_unset_with_an_overlay_shows_the_base_value(self, tmp_path: Path):
+        before = json.dumps({"autoswitch": {"threshold": 80}})
+        settings_path(tmp_path).write_text(before)
+        _local(tmp_path).write_text(json.dumps({"autoswitch": {"threshold": 70}}))
+        assert unset_setting(tmp_path, "autoswitch.threshold") is True
+        assert "autoswitch" not in json.loads(_local(tmp_path).read_text())
+        assert settings_path(tmp_path).read_text() == before
+        _, value, is_set = next(
+            row for row in effective_settings(tmp_path) if row[0].dotted == "autoswitch.threshold"
+        )
+        assert (value, is_set) == (80.0, True)
+
+    def test_unset_of_a_key_only_the_base_sets_writes_nothing(self, tmp_path: Path):
+        settings_path(tmp_path).write_text(json.dumps({"autoswitch": {"threshold": 80}}))
+        _local(tmp_path).write_text("{}")
+        assert unset_setting(tmp_path, "autoswitch.threshold") is False
+        assert _local(tmp_path).read_text() == "{}"
+
+    def test_a_bool_equal_to_the_base_literal_still_lands(self, tmp_path: Path):
+        """Python reads ``1 == True``; a write must not compare values."""
+        settings_path(tmp_path).write_text(json.dumps({"usage": {"headerProbe": 1}}))
+        _local(tmp_path).write_text("{}")
+        value = set_setting(tmp_path, "usage.headerProbe", "true")
+        assert json.loads(_local(tmp_path).read_text())["usage"]["headerProbe"] is value
+        assert next(
+            v for s, v, _ in effective_settings(tmp_path) if s.dotted == "usage.headerProbe"
+        ) is value
+
+    @pytest.mark.parametrize("body", ["", " \n"], ids=["touched", "whitespace"])
+    def test_an_empty_local_file_is_an_empty_overlay(
+        self, tmp_path: Path, caplog, body
+    ):
+        """``touch settings.local.json`` is the natural way to opt in."""
+        settings_path(tmp_path).write_text(json.dumps({"autoswitch": {"threshold": 80}}))
+        before = settings_path(tmp_path).read_bytes()
+        _local(tmp_path).write_text(body)
+        with caplog.at_level(logging.WARNING):
+            assert load_settings(tmp_path).threshold == 80.0
+        assert not caplog.records
+        set_setting(tmp_path, "autoswitch.threshold", "70")
+        assert json.loads(_local(tmp_path).read_text())["autoswitch"]["threshold"] == 70.0
+        assert settings_path(tmp_path).read_bytes() == before
+
+    def test_a_dangling_local_link_still_takes_the_write(self, tmp_path: Path):
+        _local(tmp_path).symlink_to(tmp_path / "gone" / "settings.local.json")
+        assert settings_write_path(tmp_path) == _local(tmp_path)
+
+    def test_corrupt_local_degrades_reads_and_refuses_writes(self, tmp_path: Path):
+        settings_path(tmp_path).write_text(json.dumps({"autoswitch": {"threshold": 80}}))
+        _local(tmp_path).write_text("{not json")
+        assert load_settings(tmp_path).threshold == 80.0
+        with pytest.raises(ConfigError, match="not valid JSON"):
+            set_setting(tmp_path, "autoswitch.cooldownSeconds", "600")
+        assert _local(tmp_path).read_text() == "{not json"
